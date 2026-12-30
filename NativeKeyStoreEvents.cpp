@@ -725,15 +725,26 @@ extern "C" int native_aks_keybag_locked_fast(void) {
 }
 
 // Called from the root-only fingerprint control channel after a real forUnlock
-// Touch ID match. Re-unlocks the software keybag with the cached master key and
-// reports sls=7 (BioUnlocked) with the mesa token bit until consumed/timed out.
+// Touch ID match. Re-unlocks the software keybag with the cached master key (when
+// aks-keybag=1 is active with a passcode) and reports sls=7 (BioUnlocked) with
+// the mesa token bit until consumed/timed out so loginwindow (BKMatchDetailUnlocked)
+// and pam_aks's lastatus helper accept Touch ID unlock even in always-unlocked
+// deviceKey() mode.
 extern "C" int native_aks_bio_unlocked(void) {
-    if (!keybagModeEnabled()) return (int)kAksUnsupported;
+    if (!keybagModeEnabled()) {
+        const uint64_t now = native_aks_keybag_now_seconds();
+        __atomic_store_n(&gBioUnlockDeadlineSec, now ? now + kBioUnlockLifetimeSec : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBioUnlockValid, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+        return (int)kIOReturnSuccess;
+    }
     KeybagLockGuard guard;
     if (!gKeybag.isInitialized() || gKeybag.isCorrupted()) return (int)kAksNotPermitted;
     if (!gKeybag.hasPasscode()) {
+        const uint64_t now = native_aks_keybag_now_seconds();
+        __atomic_store_n(&gBioUnlockDeadlineSec, now ? now + kBioUnlockLifetimeSec : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBioUnlockValid, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
-        bio_unlock_clear();
         return (int)kIOReturnSuccess;
     }
     if (!gKeybag.canBioUnlock()) return (int)kAksNotPermitted;

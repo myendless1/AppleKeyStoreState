@@ -117,6 +117,8 @@ extern int g_perUserNotFoundMode;
 extern int g_perUserEnabledMode;
 extern int g_softScreenLockMode;
 extern int g_refKeyMode;
+extern int g_isLastatus;
+extern uint64_t g_nowSec;
 extern DetailEvent g_lastDetail;
 ''')
 
@@ -131,6 +133,8 @@ int g_perUserNotFoundMode = -1;
 int g_perUserEnabledMode = -1;
 int g_softScreenLockMode = -1;
 int g_refKeyMode = -1;
+int g_isLastatus = 0;
+uint64_t g_nowSec = 1000;
 DetailEvent g_lastDetail = {};
 
 extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
@@ -143,7 +147,8 @@ extern "C" int native_aks_per_user_enabled(void) { return g_perUserEnabledMode; 
 extern "C" int native_aks_soft_screen_lock(void) { return g_softScreenLockMode; }
 extern "C" int native_aks_ref_key_enabled(void) { return g_refKeyMode; }
 extern "C" uint32_t native_aks_caller_uid(void) { return 0; }
-extern "C" int native_aks_caller_is_lastatus(void) { return 0; }
+extern "C" int native_aks_caller_is_lastatus(void) { return g_isLastatus; }
+extern "C" uint64_t native_aks_keybag_now_seconds(void) { return g_nowSec; }
 extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
     ++g_detailCalls;
     g_lastDetail = {sel, inCount, in0, rc};
@@ -789,6 +794,52 @@ int main() {
     }
     testSelector43(client);
     testIdentityFileSafeguard();
+
+    // Non-keybag BioUnlock (aks-keybag=0): arms 30 s BioUnlocked (sls=7, ss|=0x10)
+    // for lastatus on per-user handles and on device handles while preserving
+    // kIOReturnNotFound for non-lastatus callers on per-user handles.
+    {
+        g_perUserNotFoundMode = 1;
+        g_softScreenLockMode = 0;
+        g_lockState = 3;
+        g_nowSec = 5000;
+        g_isLastatus = 0;
+        assert(native_aks_bio_unlocked() == kIOReturnSuccess);
+        uint8_t buffer[256];
+        uint64_t user501[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+        uint64_t devBag[1] = {0};
+        uint64_t outScalar[1] = {0};
+        IOExternalMethodArguments u17{user501, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(17, &u17) == (IOReturn)0xe00002f0);
+        IOExternalMethodArguments u35{user501, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(35, &u35) == (IOReturn)0xe00002f0);
+        g_isLastatus = 1;
+        for (uint32_t sel : {17u, 35u}) {
+            IOExternalMethodArguments lu{user501, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(sel, &lu) == kIOReturnSuccess);
+            std::map<std::string, int64_t> st;
+            assert(decode(buffer, lu.structureOutputSize, st));
+            assert(st["sls"] == 7 && (st["ss"] & 0x10) != 0);
+        }
+        g_isLastatus = 0;
+        IOExternalMethodArguments ls{devBag, 1, outScalar, 1, nullptr, 0};
+        assert(client->externalMethod(7, &ls) == kIOReturnSuccess && (outScalar[0] & 0x10) != 0);
+        // Expiry after 30 s clears BioUnlocked cleanly.
+        g_nowSec = 5031;
+        g_isLastatus = 1;
+        IOExternalMethodArguments expired{user501, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(17, &expired) == (IOReturn)0xe00002f0);
+        // Re-arm and verify selector 8 clears BioUnlocked even when aks-screen-lock=0.
+        g_nowSec = 5100;
+        assert(native_aks_bio_unlocked() == kIOReturnSuccess);
+        IOExternalMethodArguments lockArgs{devBag, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(8, &lockArgs) == (IOReturn)0xe00002c7);
+        IOExternalMethodArguments cleared{user501, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(17, &cleared) == (IOReturn)0xe00002f0);
+        g_isLastatus = 0;
+        g_softScreenLockMode = -1;
+        g_perUserNotFoundMode = -1;
+    }
 
     assert(client->clientClose() == kIOReturnSuccess && static_cast<IOUserClient *>(client)->terminated);
     assert(g_calls > 10 && g_detailCalls == g_calls);
